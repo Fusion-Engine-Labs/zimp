@@ -79,6 +79,11 @@ pub fn build(b: *std.Build) void {
     });
 
     const run_mod_tests = b.addRunArtifact(mod_tests);
+    // Tool-backed tests depend on PATH, ZIMP_* variables and the shader tool
+    // binaries, none of which a cached run can see (nor can build.zig, whose
+    // configuration is itself cached). Always run, so a result reflects the
+    // toolchain installed now.
+    run_mod_tests.has_side_effects = true;
 
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_mod_tests.step);

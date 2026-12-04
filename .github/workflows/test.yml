@@ -14,6 +14,14 @@ concurrency:
     group: ${{ github.workflow }}-${{ github.ref }}
     cancel-in-progress: true
 
+env:
+    # The pinned shader toolchain (docs/slang). The native test and example
+    # jobs install it with scripts/ci/install_shader_tools.sh; cross-target
+    # compile jobs need only Zig.
+    VULKAN_SDK_VERSION: 1.4.313.0
+    VULKAN_SDK_SHA256: 4e957b66ade85eeaee95932aa7e3b45aea64db373c58a5eaefc8228cc71445c2
+    SLANG_VERSION: 2025.7.1
+
 jobs:
     fmt:
         runs-on: blacksmith-4vcpu-ubuntu-2404
@@ -37,6 +45,13 @@ jobs:
             fail-fast: false
             matrix:
                 optimize: [Debug, ReleaseSafe, ReleaseFast, ReleaseSmall]
+        env:
+            # Tool-backed tests always run, and fail rather than skip without
+            # the shader tools.
+            ZIMP_REQUIRE_SHADER_TOOLS: "1"
+            # Debug finds slangc and spirv-cross through ZIMP_SLANGC and
+            # ZIMP_SPIRV_CROSS with the SDK off PATH; the others search PATH.
+            SHADER_TOOLS_SELECT: ${{ matrix.optimize == 'Debug' && 'environment' || 'path' }}
 
         steps:
             - name: Checkout code
@@ -47,6 +62,15 @@ jobs:
               with:
                   version: 0.17.0
                   cache-key: test-${{ matrix.optimize }}
+
+            - name: Cache Vulkan SDK archive
+              uses: actions/cache@v4
+              with:
+                  path: ${{ runner.temp }}/vulkan-sdk/vulkansdk-linux-x86_64-${{ env.VULKAN_SDK_VERSION }}.tar.xz
+                  key: vulkan-sdk-linux-${{ env.VULKAN_SDK_VERSION }}-${{ env.VULKAN_SDK_SHA256 }}
+
+            - name: Install and probe shader tools
+              run: bash scripts/ci/install_shader_tools.sh "${{ runner.temp }}/vulkan-sdk"
 
             # check covers the CLI, the load bench and the test binary
             - name: Compile everything (${{ matrix.optimize }})
@@ -95,6 +119,10 @@ jobs:
                         aarch64-macos,
                         aarch64-linux,
                     ]
+        env:
+            # Only the native job cooks, so only it requires the shader tools.
+            # Its install step's probe fails the job when they do not work.
+            ZIMP_REQUIRE_SHADER_TOOLS: ${{ matrix.target == 'native' && '1' || '' }}
 
         steps:
             - name: Checkout code
@@ -105,6 +133,17 @@ jobs:
               with:
                   version: 0.17.0
                   cache-key: examples-${{ matrix.target }}
+
+            - name: Cache Vulkan SDK archive
+              if: matrix.target == 'native'
+              uses: actions/cache@v4
+              with:
+                  path: ${{ runner.temp }}/vulkan-sdk/vulkansdk-linux-x86_64-${{ env.VULKAN_SDK_VERSION }}.tar.xz
+                  key: vulkan-sdk-linux-${{ env.VULKAN_SDK_VERSION }}-${{ env.VULKAN_SDK_SHA256 }}
+
+            - name: Install and probe shader tools
+              if: matrix.target == 'native'
+              run: bash scripts/ci/install_shader_tools.sh "${{ runner.temp }}/vulkan-sdk"
 
             - name: Build consumer example for ${{ matrix.target }}
               working-directory: examples
