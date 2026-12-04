@@ -87,6 +87,7 @@ fn publishOne(allocator: std.mem.Allocator, ctx: *const CookContext, asset: buil
         .io = ctx.io,
         .source_dir = ctx.source,
         .project_id = ctx.projectId(),
+        .tools = ctx.tools,
         .source = source_file,
         .bytes = asset.bytes,
         .writer = &writer.interface,

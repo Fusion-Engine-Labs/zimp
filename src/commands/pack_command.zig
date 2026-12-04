@@ -198,6 +198,7 @@ fn logSummary(out_path: []const u8, stats: *const packer.Stats, elapsed_ns: u64)
 }
 
 const testing = std.testing;
+const no_environ: std.process.Environ.Map = .init(testing.allocator);
 const PackStore = @import("../runtime.zig").PackStore;
 const CookCommand = @import("cook_command.zig").CookCommand;
 const project_manifest = @import("../project/manifest.zig");
@@ -262,7 +263,7 @@ test "pack --source packs a directory-mode cook that loads back" {
     defer testing.allocator.free(out);
 
     {
-        const cook = try CookCommand.parseFromArgs(testing.allocator, testing.io, &.{ "zimp", "cook", "--source", src, "--output", cooked });
+        const cook = try CookCommand.parseFromArgs(testing.allocator, testing.io, &.{ "zimp", "cook", "--source", src, "--output", cooked }, &no_environ);
         defer cook.deinit();
         try cook.run(.none);
     }
@@ -306,7 +307,7 @@ test "pack --project writes the manifest's asset_pack with builtins included" {
     const root = try realPath(tmp.dir);
     defer testing.allocator.free(root);
     {
-        const cook = try CookCommand.parseFromArgs(testing.allocator, testing.io, &.{ "zimp", "cook", "--project", root });
+        const cook = try CookCommand.parseFromArgs(testing.allocator, testing.io, &.{ "zimp", "cook", "--project", root }, &no_environ);
         defer cook.deinit();
         try cook.run(.none);
     }
@@ -324,6 +325,47 @@ test "pack --project writes the manifest's asset_pack with builtins included" {
     for (manifest.entries) |entry| {
         const index = store.pak.findKind(entry.kind, entry.id).?;
         var asset = try store.load(testing.allocator, testing.io, index);
+        defer asset.deinit(testing.allocator);
+    }
+}
+
+test "packed project cooks, packs and loads when the shader tools are missing" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const project: project_manifest.ProjectManifest = .{
+        .project_id = .parseComptime("bf5a424f-e93e-4977-9a7a-0c522318dfdc"),
+        .asset_pack = "dist/game.zpak",
+    };
+    try project.save(testing.allocator, testing.io, tmp.dir);
+    try tmp.dir.createDirPath(testing.io, "assets/shaders");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "assets/shaders/tri.vert", .data = "#version 410 core\nvoid main() { gl_Position = vec4(0.0); }\n" });
+
+    const root = try realPath(tmp.dir);
+    defer testing.allocator.free(root);
+    const missing_slangc = try std.fs.path.join(testing.allocator, &.{ root, "no-sdk", "slangc" });
+    defer testing.allocator.free(missing_slangc);
+    var environ = std.process.Environ.Map.init(testing.allocator);
+    defer environ.deinit();
+    try environ.put("ZIMP_SLANGC", missing_slangc);
+    try environ.put("ZIMP_SPIRV_CROSS", missing_slangc);
+    {
+        const cook = try CookCommand.parseFromArgs(testing.allocator, testing.io, &.{ "zimp", "cook", "--project", root }, &environ);
+        defer cook.deinit();
+        try cook.run(.none);
+    }
+    {
+        // Packing and loading never consult the shader tools.
+        const pack = try parse(&.{ "zimp", "pack", "--project", root });
+        defer pack.deinit();
+        try pack.run();
+    }
+
+    var manifest = try manifest_codec.loadFromDir(testing.allocator, testing.io, tmp.dir, project.asset_manifest);
+    defer manifest.deinit();
+    var store = try PackStore.open(testing.io, tmp.dir, "dist/game.zpak");
+    defer store.close(testing.io);
+    for (manifest.entries) |entry| {
+        var asset = try store.load(testing.allocator, testing.io, store.pak.findKind(entry.kind, entry.id).?);
         defer asset.deinit(testing.allocator);
     }
 }

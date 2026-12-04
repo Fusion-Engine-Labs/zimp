@@ -268,6 +268,7 @@ const CookJobRunner = struct {
             .source_dir = self.ctx.source,
             .project_id = self.ctx.projectId(),
             .target_profile = self.ctx.target_profile,
+            .tools = self.ctx.tools,
             .source = self.record.source,
             .bytes = source_bytes,
             .writer = &file_writer.interface,

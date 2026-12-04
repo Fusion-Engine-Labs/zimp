@@ -17,7 +17,7 @@ const performance_allocator = if (builtin.single_threaded) std.heap.c_allocator 
 pub fn main(init: ProcessInit) !void {
     if (comptime builtin.mode == .debug) {
         const args = try init.minimal.args.toSlice(init.arena.allocator());
-        return run(init.gpa, init.io, args);
+        return run(init.gpa, init.io, args, init.environ_map);
     }
 
     var arena = std.heap.ArenaAllocator.init(performance_allocator);
@@ -30,16 +30,19 @@ pub fn main(init: ProcessInit) !void {
     defer io.deinit();
 
     const args = try init.args.toSlice(arena.allocator());
-    return run(performance_allocator, io.io(), args);
+    // Lives in the arena for the whole run; commands borrow its strings.
+    const environ_map = try init.environ.createMap(arena.allocator());
+    return run(performance_allocator, io.io(), args, &environ_map);
 }
 
-fn run(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void {
+/// `environ` is the process environment (e.g. the shader tool variables).
+fn run(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8, environ: *const std.process.Environ.Map) !void {
     if (args.len < 2) {
         log.err("Not enough arguments, must provide a command of 'cook', 'pack', or 'inspect'", .{});
         std.process.exit(1);
     }
 
-    const command = Command.parse(allocator, io, args) catch |err| {
+    const command = Command.parse(allocator, io, args, environ) catch |err| {
         log.err("Failed to parse command: {s}", .{@errorName(err)});
         std.process.exit(1);
     };

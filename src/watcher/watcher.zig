@@ -8,17 +8,24 @@ const cook_metrics = @import("../commands/cook_metrics.zig");
 const cook_pipeline = @import("../commands/cook/pipeline.zig");
 const Snapshot = @import("snapshot.zig");
 const wake_mod = @import("wake.zig");
+const ShaderToolchain = @import("../shaders/toolchain.zig").ShaderToolchain;
 const log = @import("../logger.zig");
 
 pub const Options = struct {
     poll_interval: std.Io.Duration = .fromMilliseconds(500),
     debounce: std.Io.Duration = .fromMilliseconds(250),
     debounce_Max: std.Io.Duration = .fromSeconds(5),
+    /// Shader tools for every cook. `WatchHandle.start` copies the strings,
+    /// so the caller may free its own once `start` returns.
+    tools: ShaderToolchain = .{},
 };
 
 pub const CookResult = struct {
     metrics: CookMetrics,
     ok: bool,
+    /// The shader tools this cook was given. Borrowed from the watcher:
+    /// valid only during the callback.
+    tools: ShaderToolchain = .{},
 };
 
 pub const InitialCookState = enum(u8) {
@@ -127,7 +134,7 @@ fn cook(self: *Watcher) CookResult {
 
     const metrics = cook_pipeline.run(counting.allocator(), &counting, &self.ctx, progress) catch |err| {
         log.err("watch: cook failed: {s}", .{@errorName(err)});
-        const result: CookResult = .{ .metrics = .{}, .ok = false };
+        const result: CookResult = .{ .metrics = .{}, .ok = false, .tools = self.ctx.tools };
         self.callback.notify(result);
         return result;
     };
@@ -146,7 +153,7 @@ fn cook(self: *Watcher) CookResult {
         log.warn("watch: cooked finished with {d} error(s); will retry on next change", .{metrics.assets_errored});
     }
 
-    const result: CookResult = .{ .metrics = metrics, .ok = ok };
+    const result: CookResult = .{ .metrics = metrics, .ok = ok, .tools = self.ctx.tools };
     self.callback.notify(result);
     return result;
 }

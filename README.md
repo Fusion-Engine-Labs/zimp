@@ -63,6 +63,7 @@ Designed for the [Fusion Game Engine](https://github.com/Fusion-Engine) but full
 ## Requirements
 
 - Zig 0.16+
+- For Slang shaders: `slangc` and `spirv-cross` from the Vulkan SDK (pinned: SDK 1.4.313.0, Slang 2025.7.1). Cooks that compile no Slang need neither. See [Shader tools](#shader-tools).
 
 ## Installing
 
@@ -118,9 +119,23 @@ zimp cook --project . --force
 # Cook textures for a specific graphics profile (overrides fusion.proj)
 zimp cook --project . --profile desktop
 
+# Use specific shader tools instead of $ZIMP_SLANGC / $ZIMP_SPIRV_CROSS or PATH
+zimp cook --project . --slangc ~/vulkan/1.4.313.0/x86_64/bin/slangc --spirv-cross ~/vulkan/1.4.313.0/x86_64/bin/spirv-cross
+
 # Emit machine-readable metrics for CI parsing
 zimp cook --source assets/ --output cooked/ --metrics-json
 ```
+
+### Shader tools
+
+Each tool is chosen on its own, first match wins:
+
+| Tool | Flag | Environment | Default |
+| --- | --- | --- | --- |
+| `slangc` | `--slangc <path>` | `ZIMP_SLANGC` | `slangc` on PATH |
+| `spirv-cross` | `--spirv-cross <path>` | `ZIMP_SPIRV_CROSS` | `spirv-cross` on PATH |
+
+A relative path is resolved against the directory zimp was launched from; a bare name is searched for on PATH. An empty flag or variable is an error. The asset watcher (`WatchHandle.start`) takes the same selection through `WatchOptions.tools`; resolve it from the environment with `ShaderToolchain.resolve(gpa, io, .{ .environment = .fromEnviron(env) })`. On Linux, `slangc` also needs the SDK's `lib` directory on `LD_LIBRARY_PATH` (as the SDK's `setup-env.sh` sets), even when run by absolute path.
 
 ### Pack a project for shipping
 
@@ -157,6 +172,8 @@ zimp inspect .fusion/assets.zpak     # lists every entry and checks that each on
 ```sh
 zig build test --summary all
 ```
+
+Tests that run the shader tools skip when the default tools are not installed. Set `ZIMP_REQUIRE_SHADER_TOOLS=1` (as CI does) to make them fail instead. Because those tests depend on PATH and the `ZIMP_*` variables, `zig build test` always reruns the test binary rather than reusing a cached result.
 
 ## Durable asset identity
 

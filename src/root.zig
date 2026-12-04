@@ -18,6 +18,15 @@ pub const formats = struct {
 };
 
 pub const WatchHandle = @import("watcher/handle.zig");
+/// Options for `WatchHandle.start`, including the shader tools every cook uses.
+pub const WatchOptions = WatchHandle.Options;
+
+pub const shaders = struct {
+    pub const toolchain = @import("shaders/toolchain.zig");
+};
+/// The shader tool executables a cook spawns, selected by the same rules for
+/// CLI cooks and the editor's watcher.
+pub const ShaderToolchain = shaders.toolchain.ShaderToolchain;
 
 pub const assets = struct {
     pub const asset = @import("assets/asset.zig");
@@ -199,6 +208,10 @@ test "public API exposes format and asset construction types" {
     _ = path.resolveShaderInclude;
     _ = path.cookedOutput;
     _ = WatchHandle;
+    _ = WatchOptions;
+    _ = ShaderToolchain;
+    _ = ShaderToolchain.Settings.fromEnviron;
+    _ = ShaderToolchain.resolve;
 }
 
 test {
@@ -284,6 +297,7 @@ test {
     _ = @import("scene/json_codec.zig");
     _ = @import("scene/binary_codec.zig");
     _ = @import("builtin/registry.zig");
+    _ = @import("shaders/toolchain.zig");
 }
 
 /// Public declarations are analyzed lazily, so a broken `pub const` in this
