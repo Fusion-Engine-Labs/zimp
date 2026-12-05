@@ -1,6 +1,7 @@
 const std = @import("std");
 const ProjectId = @import("../../id/id_types.zig").ProjectId;
 const TargetProfile = @import("../../assets/cooked/target_profile.zig").TargetProfile;
+const ShaderToolchain = @import("../../shaders/toolchain.zig").ShaderToolchain;
 
 /// Present when cooking a project (`zimp cook --project <root>`): after the
 /// cook, the pipeline builds `assets.zmanifest`
@@ -22,6 +23,9 @@ pub const CookContext = struct {
     force: bool,
     /// Graphics capabilities to encode for (texture formats).
     target_profile: TargetProfile = .host(),
+    /// Shader tools for cookers that spawn them. Borrowed: the creator keeps
+    /// the strings alive until the cook ends. The default searches PATH.
+    tools: ShaderToolchain = .{},
     project: ?ProjectCookInfo = null,
 
     /// Namespace for `AssetId`s embedded in cooked references. Directory-mode

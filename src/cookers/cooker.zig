@@ -4,6 +4,7 @@ const path_helpers = @import("../path.zig");
 const SourceFile = @import("../assets/source_file.zig").SourceFile;
 const ProjectId = @import("../id/id_types.zig").ProjectId;
 const TargetProfile = @import("../assets/cooked/target_profile.zig").TargetProfile;
+const ShaderToolchain = @import("../shaders/toolchain.zig").ShaderToolchain;
 const AssetId = @import("../id/id_types.zig").AssetId;
 const derive = @import("../manifest/derive.zig");
 
@@ -20,6 +21,9 @@ pub const CookInput = struct {
     /// `manifest/derive.zig:assetIdForReference`).
     project_id: ProjectId,
     target_profile: TargetProfile = .host(),
+    /// Shader tools to spawn, borrowed from the cook context. The default
+    /// searches PATH.
+    tools: ShaderToolchain = .{},
     source: SourceFile,
     bytes: []const u8,
     writer: *std.Io.Writer,

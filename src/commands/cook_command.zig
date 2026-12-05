@@ -10,6 +10,8 @@ const cook_metrics = @import("cook_metrics.zig");
 const CountingAllocator = @import("../shared/counting_allocator.zig").CountingAllocator;
 const log = @import("../logger.zig");
 const Cache = @import("../cache/cache.zig").Cache;
+const toolchain = @import("../shaders/toolchain.zig");
+const ShaderToolchain = toolchain.ShaderToolchain;
 
 pub const CookError = error{
     NotEnoughArguments,
@@ -22,7 +24,26 @@ pub const CookError = error{
     UnknownFlag,
     DuplicateFlag,
     UnknownTargetProfile,
+    /// `--slangc`, `--spirv-cross` or their environment variable is empty.
+    EmptyToolPath,
+    /// A relative tool path could not be made absolute.
+    InvalidToolPath,
+    Canceled,
 };
+
+pub const usage =
+    \\Usage: zimp cook --source <source_dir> --output <output_dir> [options]
+    \\       zimp cook --project <root> [options]
+    \\
+    \\Options:
+    \\  --force                 Recook every asset, ignoring the incremental cache
+    \\  --profile <gl41|desktop>
+    \\                          Texture target profile (default: the project's, else the host's)
+    \\  --slangc <path>         slangc executable (default: $ZIMP_SLANGC, else slangc on PATH)
+    \\  --spirv-cross <path>    spirv-cross executable (default: $ZIMP_SPIRV_CROSS, else spirv-cross on PATH)
+    \\
+    \\A relative tool path is resolved against the current directory; a bare name is searched for on PATH.
+;
 
 pub const CookCommand = struct {
     source: std.Io.Dir,
@@ -36,8 +57,18 @@ pub const CookCommand = struct {
     /// Set in `--project` mode; owns the manifest strings that
     /// `source`/`output`/`output_path` were derived from.
     project_root: ?*ProjectRoot = null,
+    /// Set by `parseFromArgs` from `--slangc`/`--spirv-cross`, then the
+    /// environment, then PATH; owned. Null cooks with the PATH defaults.
+    tools: ?ShaderToolchain = null,
 
-    pub fn parseFromArgs(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) CookError!CookCommand {
+    /// `environ` is the process environment; it supplies the shader tools
+    /// that no flag selects.
+    pub fn parseFromArgs(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        args: []const [:0]const u8,
+        environ: *const std.process.Environ.Map,
+    ) CookError!CookCommand {
         const cwd = std.Io.Dir.cwd();
         var command: CookCommand = .{
             .source = cwd,
@@ -49,6 +80,7 @@ pub const CookCommand = struct {
         var source_arg: ?[]const u8 = null;
         var output_arg: ?[]const u8 = null;
         var project_arg: ?[]const u8 = null;
+        var tool_flags: ShaderToolchain.Settings = .{};
 
         var i: usize = 2;
         while (i < args.len) {
@@ -87,28 +119,54 @@ pub const CookCommand = struct {
                     return CookError.UnknownTargetProfile;
                 };
                 i += 1;
+            } else if (toolchain.Tool.fromFlag(args[i])) |tool| {
+                const value = tool_flags.getPtr(tool);
+                if (value.* != null) {
+                    log.err("cook: {s} given more than once", .{args[i]});
+                    return CookError.DuplicateFlag;
+                }
+                if (i + 1 >= args.len) {
+                    log.err("cook: missing value for {s}", .{args[i]});
+                    return CookError.MissingFlagValue;
+                }
+                value.* = args[i + 1];
+                i += 1;
             } else if (std.mem.eql(u8, "--force", args[i])) {
                 if (command.force) return CookError.DuplicateFlag;
                 command.force = true;
             } else {
-                log.err("cook: unknown flag '{s}'", .{args[i]});
+                log.err("cook: unknown flag '{s}'\n{s}", .{ args[i], usage });
                 return CookError.UnknownFlag;
             }
 
             i += 1;
         }
 
-        if (project_arg) |project_path| {
-            if (source_arg != null or output_arg != null) {
-                log.err("cook: --project is mutually exclusive with --source/--output; the project manifest declares the directories", .{});
-                return CookError.ConflictingFlags;
-            }
-            return parseProjectMode(&command, allocator, io, project_path);
+        if (project_arg != null and (source_arg != null or output_arg != null)) {
+            log.err("cook: --project is mutually exclusive with --source/--output; the project manifest declares the directories", .{});
+            return CookError.ConflictingFlags;
+        }
+        if (project_arg == null and (source_arg == null or output_arg == null)) {
+            log.err("cook: both --source and --output are required\n{s}", .{usage});
+            return CookError.NotEnoughArguments;
         }
 
-        if (source_arg == null or output_arg == null) {
-            log.err("cook: both --source and --output are required. Usage: zimp cook --source <source_dir> --output <output_dir> (or zimp cook --project <root>)", .{});
-            return CookError.NotEnoughArguments;
+        // Resolved before any directory opens, and before a cook could spawn a
+        // tool in another working directory.
+        var tools = ShaderToolchain.resolve(allocator, io, .{
+            .flags = tool_flags,
+            .environment = .fromEnviron(environ),
+        }) catch |err| return switch (err) {
+            error.EmptyToolPath => CookError.EmptyToolPath,
+            error.OutOfMemory => CookError.OutOfMemory,
+            error.CurrentDirUnavailable => CookError.InvalidToolPath,
+            error.Canceled => CookError.Canceled,
+        };
+        errdefer tools.deinit(allocator);
+        command.tools = tools;
+
+        if (project_arg) |project_path| {
+            return parseProjectMode(&command, allocator, io, project_path);
         }
 
         if (source_arg) |source_path| {
@@ -190,6 +248,7 @@ pub const CookCommand = struct {
             .output_path = self.output_path,
             .force = self.force,
             .target_profile = self.resolvedTargetProfile(),
+            .tools = self.tools orelse .{},
             .project = if (self.project_root) |pr| ProjectCookInfo{
                 .project_id = pr.manifest.project_id,
                 .root_dir = pr.root_dir,
@@ -225,44 +284,49 @@ pub const CookCommand = struct {
             pr.deinit();
             self.allocator.destroy(pr);
         }
+        if (self.tools) |tools| {
+            var owned = tools;
+            owned.deinit(self.allocator);
+        }
     }
 };
 
 const testing = std.testing;
+const no_environ: std.process.Environ.Map = .init(testing.allocator);
 
 test "CookCommand.parseFromArgs errors with NotEnoughArguments when no flags provided" {
     const args: []const [:0]const u8 = &.{ "zimp", "cook" };
-    const result = CookCommand.parseFromArgs(testing.allocator, testing.io, args);
+    const result = CookCommand.parseFromArgs(testing.allocator, testing.io, args, &no_environ);
     try testing.expectError(CookError.NotEnoughArguments, result);
 }
 
 test "CookCommand.parseFromArgs errors with NotEnoughArguments with only --source" {
     const args: []const [:0]const u8 = &.{ "zimp", "cook", "--source", "." };
-    const result = CookCommand.parseFromArgs(testing.allocator, testing.io, args);
+    const result = CookCommand.parseFromArgs(testing.allocator, testing.io, args, &no_environ);
     try testing.expectError(CookError.NotEnoughArguments, result);
 }
 
 test "CookCommand.parseFromArgs errors with NotEnoughArguments with only --output" {
     const args: []const [:0]const u8 = &.{ "zimp", "cook", "--output", "." };
-    const result = CookCommand.parseFromArgs(testing.allocator, testing.io, args);
+    const result = CookCommand.parseFromArgs(testing.allocator, testing.io, args, &no_environ);
     try testing.expectError(CookError.NotEnoughArguments, result);
 }
 
 test "CookCommand.parseFromArgs errors with SourceDirNotFound for nonexistent source" {
     const args: []const [:0]const u8 = &.{ "zimp", "cook", "--source", "nonexistent_dir_abc123", "--output", "." };
-    const result = CookCommand.parseFromArgs(testing.allocator, testing.io, args);
+    const result = CookCommand.parseFromArgs(testing.allocator, testing.io, args, &no_environ);
     try testing.expectError(CookError.SourceDirNotFound, result);
 }
 
 test "CookCommand.parseFromArgs errors with OutputDirNotFound for nonexistent output" {
     const args: []const [:0]const u8 = &.{ "zimp", "cook", "--source", ".", "--output", "nonexistent_dir_abc123" };
-    const result = CookCommand.parseFromArgs(testing.allocator, testing.io, args);
+    const result = CookCommand.parseFromArgs(testing.allocator, testing.io, args, &no_environ);
     try testing.expectError(CookError.OutputDirNotFound, result);
 }
 
 test "CookCommand.parseFromArgs succeeds with valid args" {
     const args: []const [:0]const u8 = &.{ "zimp", "cook", "--source", ".", "--output", "." };
-    const cmd = try CookCommand.parseFromArgs(testing.allocator, testing.io, args);
+    const cmd = try CookCommand.parseFromArgs(testing.allocator, testing.io, args, &no_environ);
     defer cmd.deinit();
 
     try testing.expect((try cmd.source.stat(testing.io)).kind == .directory);
@@ -271,7 +335,7 @@ test "CookCommand.parseFromArgs succeeds with valid args" {
 
 test "CookCommand.parseFromArgs succeeds with force arg" {
     const args: []const [:0]const u8 = &.{ "zimp", "cook", "--source", ".", "--output", ".", "--force" };
-    const cmd = try CookCommand.parseFromArgs(testing.allocator, testing.io, args);
+    const cmd = try CookCommand.parseFromArgs(testing.allocator, testing.io, args, &no_environ);
     defer cmd.deinit();
 
     try testing.expect(cmd.force == true);
@@ -281,7 +345,7 @@ test "CookCommand.parseFromArgs succeeds with force arg" {
 
 test "CookCommand.parseFromArgs accepts flags in any order" {
     const args: []const [:0]const u8 = &.{ "zimp", "cook", "--output", ".", "--source", "." };
-    const cmd = try CookCommand.parseFromArgs(testing.allocator, testing.io, args);
+    const cmd = try CookCommand.parseFromArgs(testing.allocator, testing.io, args, &no_environ);
     defer cmd.deinit();
 
     try testing.expect(cmd.force == false);
@@ -291,12 +355,12 @@ test "CookCommand.parseFromArgs accepts flags in any order" {
 
 test "CookCommand.parseFromArgs rejects unknown flags even when argument count is sufficient" {
     const args: []const [:0]const u8 = &.{ "zimp", "cook", "--foo", "a", "--bar", "b" };
-    try testing.expectError(CookError.UnknownFlag, CookCommand.parseFromArgs(testing.allocator, testing.io, args));
+    try testing.expectError(CookError.UnknownFlag, CookCommand.parseFromArgs(testing.allocator, testing.io, args, &no_environ));
 }
 
 test "CookCommand.parseFromArgs rejects duplicate flags" {
     const args: []const [:0]const u8 = &.{ "zimp", "cook", "--source", ".", "--source", ".", "--output", "." };
-    try testing.expectError(CookError.DuplicateFlag, CookCommand.parseFromArgs(testing.allocator, testing.io, args));
+    try testing.expectError(CookError.DuplicateFlag, CookCommand.parseFromArgs(testing.allocator, testing.io, args, &no_environ));
 }
 
 test "CookCommand.run executes without error" {
@@ -406,13 +470,13 @@ test "CookCommand.run recooks after sources before others were deleted" {
 
 test "CookCommand.deinit cleans up without error" {
     const args: []const [:0]const u8 = &.{ "zimp", "cook", "--source", ".", "--output", "." };
-    const cmd = try CookCommand.parseFromArgs(testing.allocator, testing.io, args);
+    const cmd = try CookCommand.parseFromArgs(testing.allocator, testing.io, args, &no_environ);
     cmd.deinit();
 }
 
 test "CookCommand.parseFromArgs rejects --project combined with --source/--output" {
     const args: []const [:0]const u8 = &.{ "zimp", "cook", "--project", ".", "--source", "." };
-    const result = CookCommand.parseFromArgs(testing.allocator, testing.io, args);
+    const result = CookCommand.parseFromArgs(testing.allocator, testing.io, args, &no_environ);
     try testing.expectError(CookError.ConflictingFlags, result);
 }
 
@@ -425,7 +489,7 @@ test "CookCommand.parseFromArgs rejects --project without a manifest" {
     const root_z = try testing.allocator.dupeSentinel(u8, real_path_buf[0..len], '\x00');
     defer testing.allocator.free(root_z);
     const args: []const [:0]const u8 = &.{ "zimp", "cook", "--project", root_z };
-    const result = CookCommand.parseFromArgs(testing.allocator, testing.io, args);
+    const result = CookCommand.parseFromArgs(testing.allocator, testing.io, args, &no_environ);
     try testing.expectError(CookError.ProjectOpenFailed, result);
 }
 
@@ -436,7 +500,7 @@ const manifest_codec = @import("../manifest/codec.zig");
 
 fn runProjectCook(root_path: [:0]const u8) !void {
     const args: []const [:0]const u8 = &.{ "zimp", "cook", "--project", root_path };
-    const cmd = try CookCommand.parseFromArgs(testing.allocator, testing.io, args);
+    const cmd = try CookCommand.parseFromArgs(testing.allocator, testing.io, args, &no_environ);
     defer cmd.deinit();
     try cmd.run(.none);
 }
@@ -552,7 +616,7 @@ test "project cook derives stable ids" {
 
 test "CookCommand.parseFromArgs reads --profile" {
     const args: []const [:0]const u8 = &.{ "zimp", "cook", "--source", ".", "--output", ".", "--profile", "gl41" };
-    const cmd = try CookCommand.parseFromArgs(testing.allocator, testing.io, args);
+    const cmd = try CookCommand.parseFromArgs(testing.allocator, testing.io, args, &no_environ);
     defer cmd.deinit();
 
     try testing.expectEqual(TargetProfile.gl41, cmd.resolvedTargetProfile());
@@ -560,7 +624,7 @@ test "CookCommand.parseFromArgs reads --profile" {
 
 test "CookCommand.parseFromArgs defaults to the host profile" {
     const args: []const [:0]const u8 = &.{ "zimp", "cook", "--source", ".", "--output", "." };
-    const cmd = try CookCommand.parseFromArgs(testing.allocator, testing.io, args);
+    const cmd = try CookCommand.parseFromArgs(testing.allocator, testing.io, args, &no_environ);
     defer cmd.deinit();
 
     try testing.expectEqual(TargetProfile.host(), cmd.resolvedTargetProfile());
@@ -568,7 +632,191 @@ test "CookCommand.parseFromArgs defaults to the host profile" {
 
 test "CookCommand.parseFromArgs rejects unknown and duplicate --profile" {
     const unknown: []const [:0]const u8 = &.{ "zimp", "cook", "--source", ".", "--output", ".", "--profile", "metal" };
-    try testing.expectError(CookError.UnknownTargetProfile, CookCommand.parseFromArgs(testing.allocator, testing.io, unknown));
+    try testing.expectError(CookError.UnknownTargetProfile, CookCommand.parseFromArgs(testing.allocator, testing.io, unknown, &no_environ));
     const duplicate: []const [:0]const u8 = &.{ "zimp", "cook", "--profile", "gl41", "--profile", "desktop" };
-    try testing.expectError(CookError.DuplicateFlag, CookCommand.parseFromArgs(testing.allocator, testing.io, duplicate));
+    try testing.expectError(CookError.DuplicateFlag, CookCommand.parseFromArgs(testing.allocator, testing.io, duplicate, &no_environ));
+}
+
+fn testEnviron(slangc: ?[]const u8, spirv_cross: ?[]const u8) !std.process.Environ.Map {
+    var environ = std.process.Environ.Map.init(testing.allocator);
+    errdefer environ.deinit();
+    try environ.put("PATH", "/usr/bin");
+    if (slangc) |value| try environ.put("ZIMP_SLANGC", value);
+    if (spirv_cross) |value| try environ.put("ZIMP_SPIRV_CROSS", value);
+    return environ;
+}
+
+fn testToolPath(comptime name: []const u8) [:0]const u8 {
+    return if (builtin.os.tag == .windows) "C:\\sdk\\" ++ name ++ ".exe" else "/opt/sdk/" ++ name;
+}
+
+fn expectTool(expected_path: []const u8, expected_source: toolchain.Source, actual: toolchain.Executable) !void {
+    try testing.expectEqualStrings(expected_path, actual.path);
+    try testing.expectEqual(expected_source, actual.source);
+}
+
+test "CookCommand.parseFromArgs defaults the shader tools to PATH" {
+    var environ = try testEnviron(null, null);
+    defer environ.deinit();
+    const args: []const [:0]const u8 = &.{ "zimp", "cook", "--source", ".", "--output", "." };
+    const cmd = try CookCommand.parseFromArgs(testing.allocator, testing.io, args, &environ);
+    defer cmd.deinit();
+
+    try expectTool("slangc", .default, cmd.tools.?.slangc);
+    try expectTool("spirv-cross", .default, cmd.tools.?.spirv_cross);
+}
+
+test "CookCommand.parseFromArgs selects each shader tool independently" {
+    var environ = try testEnviron(null, testToolPath("env-spirv-cross"));
+    defer environ.deinit();
+
+    const slangc_only: []const [:0]const u8 = &.{ "zimp", "cook", "--source", ".", "--output", ".", "--slangc", testToolPath("flag-slangc") };
+    const first = try CookCommand.parseFromArgs(testing.allocator, testing.io, slangc_only, &environ);
+    defer first.deinit();
+    try expectTool(testToolPath("flag-slangc"), .flag, first.tools.?.slangc);
+    try expectTool(testToolPath("env-spirv-cross"), .environment, first.tools.?.spirv_cross);
+
+    const spirv_cross_only: []const [:0]const u8 = &.{ "zimp", "cook", "--spirv-cross", testToolPath("flag-spirv-cross"), "--source", ".", "--output", "." };
+    const second = try CookCommand.parseFromArgs(testing.allocator, testing.io, spirv_cross_only, &no_environ);
+    defer second.deinit();
+    try expectTool("slangc", .default, second.tools.?.slangc);
+    try expectTool(testToolPath("flag-spirv-cross"), .flag, second.tools.?.spirv_cross);
+}
+
+test "CookCommand.parseFromArgs prefers tool flags over the environment" {
+    var environ = try testEnviron(testToolPath("env-slangc"), testToolPath("env-spirv-cross"));
+    defer environ.deinit();
+
+    const env_only: []const [:0]const u8 = &.{ "zimp", "cook", "--source", ".", "--output", "." };
+    const from_env = try CookCommand.parseFromArgs(testing.allocator, testing.io, env_only, &environ);
+    defer from_env.deinit();
+    try expectTool(testToolPath("env-slangc"), .environment, from_env.tools.?.slangc);
+    try expectTool(testToolPath("env-spirv-cross"), .environment, from_env.tools.?.spirv_cross);
+
+    const both: []const [:0]const u8 = &.{
+        "zimp",     "cook",                      "--source",      ".",                              "--output", ".",
+        "--slangc", testToolPath("flag-slangc"), "--spirv-cross", testToolPath("flag-spirv-cross"),
+    };
+    const from_flags = try CookCommand.parseFromArgs(testing.allocator, testing.io, both, &environ);
+    defer from_flags.deinit();
+    try expectTool(testToolPath("flag-slangc"), .flag, from_flags.tools.?.slangc);
+    try expectTool(testToolPath("flag-spirv-cross"), .flag, from_flags.tools.?.spirv_cross);
+}
+
+test "CookCommand.parseFromArgs resolves a relative tool flag against the launching directory" {
+    const relative = if (builtin.os.tag == .windows) "tools\\slangc.exe" else "tools/slangc";
+    const cwd = try std.process.currentPathAlloc(testing.io, testing.allocator);
+    defer testing.allocator.free(cwd);
+    const expected = try std.fs.path.resolveAlloc(testing.allocator, &.{ cwd, relative });
+    defer testing.allocator.free(expected);
+
+    const args: []const [:0]const u8 = &.{ "zimp", "cook", "--source", ".", "--output", ".", "--slangc", relative };
+    const cmd = try CookCommand.parseFromArgs(testing.allocator, testing.io, args, &no_environ);
+    defer cmd.deinit();
+    try expectTool(expected, .flag, cmd.tools.?.slangc);
+}
+
+test "CookCommand.parseFromArgs rejects empty, missing and duplicate tool values" {
+    const empty_flag: []const [:0]const u8 = &.{ "zimp", "cook", "--source", ".", "--output", ".", "--slangc", "" };
+    try testing.expectError(CookError.EmptyToolPath, CookCommand.parseFromArgs(testing.allocator, testing.io, empty_flag, &no_environ));
+
+    var empty_env = try testEnviron(null, "");
+    defer empty_env.deinit();
+    const plain: []const [:0]const u8 = &.{ "zimp", "cook", "--source", ".", "--output", "." };
+    try testing.expectError(CookError.EmptyToolPath, CookCommand.parseFromArgs(testing.allocator, testing.io, plain, &empty_env));
+    // A flag shadows its empty environment variable.
+    const shadowed: []const [:0]const u8 = &.{ "zimp", "cook", "--source", ".", "--output", ".", "--spirv-cross", testToolPath("spirv-cross") };
+    const cmd = try CookCommand.parseFromArgs(testing.allocator, testing.io, shadowed, &empty_env);
+    cmd.deinit();
+
+    const missing_slangc: []const [:0]const u8 = &.{ "zimp", "cook", "--source", ".", "--output", ".", "--slangc" };
+    try testing.expectError(CookError.MissingFlagValue, CookCommand.parseFromArgs(testing.allocator, testing.io, missing_slangc, &no_environ));
+    const missing_spirv_cross: []const [:0]const u8 = &.{ "zimp", "cook", "--source", ".", "--output", ".", "--spirv-cross" };
+    try testing.expectError(CookError.MissingFlagValue, CookCommand.parseFromArgs(testing.allocator, testing.io, missing_spirv_cross, &no_environ));
+
+    const duplicate_slangc: []const [:0]const u8 = &.{ "zimp", "cook", "--slangc", testToolPath("a"), "--source", ".", "--output", ".", "--slangc", testToolPath("b") };
+    try testing.expectError(CookError.DuplicateFlag, CookCommand.parseFromArgs(testing.allocator, testing.io, duplicate_slangc, &no_environ));
+    const duplicate_spirv_cross: []const [:0]const u8 = &.{ "zimp", "cook", "--spirv-cross", testToolPath("a"), "--spirv-cross", testToolPath("a") };
+    try testing.expectError(CookError.DuplicateFlag, CookCommand.parseFromArgs(testing.allocator, testing.io, duplicate_spirv_cross, &no_environ));
+}
+
+test "CookCommand.parseFromArgs releases resolved tools when a directory fails to open" {
+    const args: []const [:0]const u8 = &.{ "zimp", "cook", "--source", "nonexistent_dir_abc123", "--output", ".", "--slangc", testToolPath("slangc") };
+    // The testing allocator reports the tool strings if they leak.
+    try testing.expectError(CookError.SourceDirNotFound, CookCommand.parseFromArgs(testing.allocator, testing.io, args, &no_environ));
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    const project_args: []const [:0]const u8 = &.{ "zimp", "cook", "--project", root, "--spirv-cross", testToolPath("spirv-cross") };
+    try testing.expectError(CookError.ProjectOpenFailed, CookCommand.parseFromArgs(testing.allocator, testing.io, project_args, &no_environ));
+}
+
+test "CookCommand.run cooks GLSL with shader tools that do not exist" {
+    var source_tmp = testing.tmpDir(.{});
+    defer source_tmp.cleanup();
+    var output_tmp = testing.tmpDir(.{});
+    defer output_tmp.cleanup();
+    try source_tmp.dir.writeFile(testing.io, .{
+        .sub_path = "tri.vert",
+        .data = "#version 460 core\nvoid main() { gl_Position = vec4(0.0); }\n",
+    });
+    const root = try output_tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    const missing_slangc = try std.fs.path.join(testing.allocator, &.{ root, "missing", "slangc" });
+    defer testing.allocator.free(missing_slangc);
+
+    const source_dir = try std.Io.Dir.openDir(source_tmp.dir, testing.io, ".", .{ .iterate = true });
+    defer source_dir.close(testing.io);
+    const output_dir = try std.Io.Dir.openDir(output_tmp.dir, testing.io, ".", .{ .iterate = true });
+    defer output_dir.close(testing.io);
+    const cmd: CookCommand = .{
+        .source = source_dir,
+        .output = output_dir,
+        .io = testing.io,
+        .allocator = testing.allocator,
+        .tools = try ShaderToolchain.clone(.{ .slangc = .{ .path = missing_slangc, .source = .flag } }, testing.allocator),
+    };
+    defer if (cmd.tools) |tools| {
+        var owned = tools;
+        owned.deinit(testing.allocator);
+    };
+
+    try cmd.run(.none);
+    try output_tmp.dir.access(testing.io, "tri.vert.zshdr", .{});
+}
+
+test "loose project cook succeeds when the configured shader tools are missing" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const project: project_manifest_mod.ProjectManifest = .{
+        .project_id = .parseComptime("bf5a424f-e93e-4977-9a7a-0c522318dfdc"),
+    };
+    try project.save(testing.allocator, testing.io, tmp.dir);
+    try tmp.dir.createDirPath(testing.io, "assets/shaders");
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "assets/shaders/tri.vert",
+        .data = "#version 410 core\nvoid main() { gl_Position = vec4(0.0); }\n",
+    });
+
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    const missing_slangc = try std.fs.path.join(testing.allocator, &.{ root, "no-sdk", "slangc" });
+    defer testing.allocator.free(missing_slangc);
+    const missing_spirv_cross = try std.fs.path.join(testing.allocator, &.{ root, "no-sdk", "spirv-cross" });
+    defer testing.allocator.free(missing_spirv_cross);
+    var environ = try testEnviron(missing_slangc, missing_spirv_cross);
+    defer environ.deinit();
+
+    // No GLSL or builtin asset spawns a tool, so selecting absent ones is fine
+    // until a Slang shader needs them.
+    const args: []const [:0]const u8 = &.{ "zimp", "cook", "--project", root };
+    const cmd = try CookCommand.parseFromArgs(testing.allocator, testing.io, args, &environ);
+    defer cmd.deinit();
+    try expectTool(missing_slangc, .environment, cmd.tools.?.slangc);
+    try cmd.run(.none);
+
+    try tmp.dir.access(testing.io, ".fusion/cooked/shaders/tri.vert.zshdr", .{});
+    try tmp.dir.access(testing.io, ".fusion/assets.zmanifest", .{});
 }

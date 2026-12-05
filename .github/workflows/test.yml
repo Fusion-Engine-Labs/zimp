@@ -14,6 +14,11 @@ concurrency:
     group: ${{ github.workflow }}-${{ github.ref }}
     cancel-in-progress: true
 
+# The native test and example jobs install the shader tools (docs/slang)
+# pinned in fusion-workspace's toolchain.lock, the one place those versions
+# live, with scripts/ci/use_workspace_shader_tools.sh. Cross-target compile
+# jobs need only Zig.
+
 jobs:
     fmt:
         runs-on: blacksmith-4vcpu-ubuntu-2404
@@ -37,6 +42,13 @@ jobs:
             fail-fast: false
             matrix:
                 optimize: [Debug, ReleaseSafe, ReleaseFast, ReleaseSmall]
+        env:
+            # Tool-backed tests always run, and fail rather than skip without
+            # the shader tools.
+            ZIMP_REQUIRE_SHADER_TOOLS: "1"
+            # Debug finds slangc and spirv-cross through ZIMP_SLANGC and
+            # ZIMP_SPIRV_CROSS with the SDK off PATH; the others search PATH.
+            SHADER_TOOLS_SELECT: ${{ matrix.optimize == 'Debug' && 'environment' || 'path' }}
 
         steps:
             - name: Checkout code
@@ -47,6 +59,21 @@ jobs:
               with:
                   version: 0.17.1
                   cache-key: test-${{ matrix.optimize }}
+
+            - name: Checkout fusion-workspace
+              uses: actions/checkout@v6
+              with:
+                  repository: Fusion-Engine-Labs/fusion-workspace
+                  path: .fusion-workspace
+
+            - name: Cache toolchain downloads
+              uses: actions/cache@v4
+              with:
+                  path: ~/.cache/fusion-workspace
+                  key: fusion-downloads-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.fusion-workspace/toolchain.lock') }}
+
+            - name: Install and select shader tools
+              run: scripts/ci/use_workspace_shader_tools.sh .fusion-workspace
 
             # check covers the CLI, the load bench and the test binary
             - name: Compile everything (${{ matrix.optimize }})
@@ -95,6 +122,10 @@ jobs:
                         aarch64-macos,
                         aarch64-linux,
                     ]
+        env:
+            # Only the native job cooks, so only it requires the shader tools.
+            # Its install step's probe fails the job when they do not work.
+            ZIMP_REQUIRE_SHADER_TOOLS: ${{ matrix.target == 'native' && '1' || '' }}
 
         steps:
             - name: Checkout code
@@ -105,6 +136,24 @@ jobs:
               with:
                   version: 0.17.1
                   cache-key: examples-${{ matrix.target }}
+
+            - name: Checkout fusion-workspace
+              if: matrix.target == 'native'
+              uses: actions/checkout@v6
+              with:
+                  repository: Fusion-Engine-Labs/fusion-workspace
+                  path: .fusion-workspace
+
+            - name: Cache toolchain downloads
+              if: matrix.target == 'native'
+              uses: actions/cache@v4
+              with:
+                  path: ~/.cache/fusion-workspace
+                  key: fusion-downloads-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.fusion-workspace/toolchain.lock') }}
+
+            - name: Install and select shader tools
+              if: matrix.target == 'native'
+              run: scripts/ci/use_workspace_shader_tools.sh .fusion-workspace
 
             - name: Build consumer example for ${{ matrix.target }}
               working-directory: examples

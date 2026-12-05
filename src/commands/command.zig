@@ -18,10 +18,16 @@ pub const Command = union(enum) {
     pack: PackCommand,
     inspect: InspectCommand,
 
-    pub fn parse(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) (CommandError || CookError || PackError || InspectError)!Command {
+    /// `environ` is the process environment, read by commands that consult it.
+    pub fn parse(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        args: []const [:0]const u8,
+        environ: *const std.process.Environ.Map,
+    ) (CommandError || CookError || PackError || InspectError)!Command {
         if (args.len < 2) return CommandError.UnknownCommand;
         if (std.mem.eql(u8, args[1], "cook")) {
-            const cmd = CookCommand.parseFromArgs(allocator, io, args) catch |err| {
+            const cmd = CookCommand.parseFromArgs(allocator, io, args, environ) catch |err| {
                 log.err("command: failed to parse 'cook' subcommand: {s}", .{@errorName(err)});
                 return err;
             };
@@ -74,6 +80,7 @@ pub const Command = union(enum) {
 };
 
 const testing = std.testing;
+const no_environ: std.process.Environ.Map = .init(testing.allocator);
 const writeTestZmeshFile = @import("../formats/zmesh.zig").writeTestZmeshFile;
 
 test {
@@ -84,19 +91,19 @@ test {
 
 test "Command.parse errors with UnknownCommand for unrecognized command" {
     const args: []const [:0]const u8 = &.{ "zimp", "unknown" };
-    const result = Command.parse(testing.allocator, testing.io, args);
+    const result = Command.parse(testing.allocator, testing.io, args, &no_environ);
     try testing.expectError(CommandError.UnknownCommand, result);
 }
 
 test "Command.parse errors with UnknownCommand for empty command string" {
     const args: []const [:0]const u8 = &.{ "zimp", "" };
-    const result = Command.parse(testing.allocator, testing.io, args);
+    const result = Command.parse(testing.allocator, testing.io, args, &no_environ);
     try testing.expectError(CommandError.UnknownCommand, result);
 }
 
 test "Command.parse routes to Cook variant" {
     const args: []const [:0]const u8 = &.{ "zimp", "cook", "--source", ".", "--output", "." };
-    const cmd = try Command.parse(testing.allocator, testing.io, args);
+    const cmd = try Command.parse(testing.allocator, testing.io, args, &no_environ);
     defer cmd.deinit();
 
     try testing.expect(std.meta.activeTag(cmd) == .cook);
@@ -105,7 +112,7 @@ test "Command.parse routes to Cook variant" {
 
 test "Command.parse routes to Pack variant" {
     const args: []const [:0]const u8 = &.{ "zimp", "pack", "--source", ".", "--output", "x.zpak" };
-    const cmd = try Command.parse(testing.allocator, testing.io, args);
+    const cmd = try Command.parse(testing.allocator, testing.io, args, &no_environ);
     defer cmd.deinit();
 
     try testing.expect(std.meta.activeTag(cmd) == .pack);
@@ -114,7 +121,7 @@ test "Command.parse routes to Pack variant" {
 
 test "Command.parse routes to Inspect variant" {
     const args: []const [:0]const u8 = &.{ "zimp", "inspect", "build.zig" };
-    const cmd = try Command.parse(testing.allocator, testing.io, args);
+    const cmd = try Command.parse(testing.allocator, testing.io, args, &no_environ);
     defer cmd.deinit();
 
     try testing.expect(std.meta.activeTag(cmd) == .inspect);
@@ -123,31 +130,31 @@ test "Command.parse routes to Inspect variant" {
 
 test "Command.parse propagates CookError.NotEnoughArguments" {
     const args: []const [:0]const u8 = &.{ "zimp", "cook" };
-    const result = Command.parse(testing.allocator, testing.io, args);
+    const result = Command.parse(testing.allocator, testing.io, args, &no_environ);
     try testing.expectError(CookError.NotEnoughArguments, result);
 }
 
 test "Command.parse propagates PackError.NotEnoughArguments" {
     const args: []const [:0]const u8 = &.{ "zimp", "pack" };
-    const result = Command.parse(testing.allocator, testing.io, args);
+    const result = Command.parse(testing.allocator, testing.io, args, &no_environ);
     try testing.expectError(PackError.NotEnoughArguments, result);
 }
 
 test "Command.parse propagates InspectError.NotEnoughArguments" {
     const args: []const [:0]const u8 = &.{ "zimp", "inspect" };
-    const result = Command.parse(testing.allocator, testing.io, args);
+    const result = Command.parse(testing.allocator, testing.io, args, &no_environ);
     try testing.expectError(InspectError.NotEnoughArguments, result);
 }
 
 test "Command.parse propagates CookError.SourceDirNotFound" {
     const args: []const [:0]const u8 = &.{ "zimp", "cook", "--source", "nonexistent_dir_abc123", "--output", "." };
-    const result = Command.parse(testing.allocator, testing.io, args);
+    const result = Command.parse(testing.allocator, testing.io, args, &no_environ);
     try testing.expectError(CookError.SourceDirNotFound, result);
 }
 
 test "Command.parse propagates InspectError.FileNotFound" {
     const args: []const [:0]const u8 = &.{ "zimp", "inspect", "nonexistent_file_abc123.txt" };
-    const result = Command.parse(testing.allocator, testing.io, args);
+    const result = Command.parse(testing.allocator, testing.io, args, &no_environ);
     try testing.expectError(InspectError.FileNotFound, result);
 }
 
@@ -203,14 +210,14 @@ test "Command.run dispatches to correct subcommand" {
 
 test "Command.deinit cleans up all variants" {
     const cook_args: []const [:0]const u8 = &.{ "zimp", "cook", "--source", ".", "--output", "." };
-    const cook = try Command.parse(testing.allocator, testing.io, cook_args);
+    const cook = try Command.parse(testing.allocator, testing.io, cook_args, &no_environ);
     cook.deinit();
 
     const pack_args: []const [:0]const u8 = &.{ "zimp", "pack", "--source", ".", "--output", "x.zpak" };
-    const pack = try Command.parse(testing.allocator, testing.io, pack_args);
+    const pack = try Command.parse(testing.allocator, testing.io, pack_args, &no_environ);
     pack.deinit();
 
     const inspect_args: []const [:0]const u8 = &.{ "zimp", "inspect", "build.zig" };
-    const inspect = try Command.parse(testing.allocator, testing.io, inspect_args);
+    const inspect = try Command.parse(testing.allocator, testing.io, inspect_args, &no_environ);
     inspect.deinit();
 }
