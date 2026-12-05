@@ -64,7 +64,6 @@ jobs:
               uses: actions/checkout@v6
               with:
                   repository: Fusion-Engine-Labs/fusion-workspace
-                  ref: setup
                   path: .fusion-workspace
 
             - name: Cache toolchain downloads
@@ -143,7 +142,6 @@ jobs:
               uses: actions/checkout@v6
               with:
                   repository: Fusion-Engine-Labs/fusion-workspace
-                  ref: setup
                   path: .fusion-workspace
 
             - name: Cache toolchain downloads
