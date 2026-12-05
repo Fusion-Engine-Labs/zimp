@@ -14,13 +14,10 @@ concurrency:
     group: ${{ github.workflow }}-${{ github.ref }}
     cancel-in-progress: true
 
-env:
-    # The pinned shader toolchain (docs/slang). The native test and example
-    # jobs install it with scripts/ci/install_shader_tools.sh; cross-target
-    # compile jobs need only Zig.
-    VULKAN_SDK_VERSION: 1.4.313.0
-    VULKAN_SDK_SHA256: 4e957b66ade85eeaee95932aa7e3b45aea64db373c58a5eaefc8228cc71445c2
-    SLANG_VERSION: 2025.7.1
+# The native test and example jobs install the shader tools (docs/slang)
+# pinned in fusion-workspace's toolchain.lock, the one place those versions
+# live, with scripts/ci/use_workspace_shader_tools.sh. Cross-target compile
+# jobs need only Zig.
 
 jobs:
     fmt:
@@ -63,14 +60,21 @@ jobs:
                   version: 0.17.0
                   cache-key: test-${{ matrix.optimize }}
 
-            - name: Cache Vulkan SDK archive
+            - name: Checkout fusion-workspace
+              uses: actions/checkout@v6
+              with:
+                  repository: Fusion-Engine-Labs/fusion-workspace
+                  ref: setup
+                  path: .fusion-workspace
+
+            - name: Cache toolchain downloads
               uses: actions/cache@v4
               with:
-                  path: ${{ runner.temp }}/vulkan-sdk/vulkansdk-linux-x86_64-${{ env.VULKAN_SDK_VERSION }}.tar.xz
-                  key: vulkan-sdk-linux-${{ env.VULKAN_SDK_VERSION }}-${{ env.VULKAN_SDK_SHA256 }}
+                  path: ~/.cache/fusion-workspace
+                  key: fusion-downloads-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.fusion-workspace/toolchain.lock') }}
 
-            - name: Install and probe shader tools
-              run: bash scripts/ci/install_shader_tools.sh "${{ runner.temp }}/vulkan-sdk"
+            - name: Install and select shader tools
+              run: scripts/ci/use_workspace_shader_tools.sh .fusion-workspace
 
             # check covers the CLI, the load bench and the test binary
             - name: Compile everything (${{ matrix.optimize }})
@@ -134,16 +138,24 @@ jobs:
                   version: 0.17.0
                   cache-key: examples-${{ matrix.target }}
 
-            - name: Cache Vulkan SDK archive
+            - name: Checkout fusion-workspace
+              if: matrix.target == 'native'
+              uses: actions/checkout@v6
+              with:
+                  repository: Fusion-Engine-Labs/fusion-workspace
+                  ref: setup
+                  path: .fusion-workspace
+
+            - name: Cache toolchain downloads
               if: matrix.target == 'native'
               uses: actions/cache@v4
               with:
-                  path: ${{ runner.temp }}/vulkan-sdk/vulkansdk-linux-x86_64-${{ env.VULKAN_SDK_VERSION }}.tar.xz
-                  key: vulkan-sdk-linux-${{ env.VULKAN_SDK_VERSION }}-${{ env.VULKAN_SDK_SHA256 }}
+                  path: ~/.cache/fusion-workspace
+                  key: fusion-downloads-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.fusion-workspace/toolchain.lock') }}
 
-            - name: Install and probe shader tools
+            - name: Install and select shader tools
               if: matrix.target == 'native'
-              run: bash scripts/ci/install_shader_tools.sh "${{ runner.temp }}/vulkan-sdk"
+              run: scripts/ci/use_workspace_shader_tools.sh .fusion-workspace
 
             - name: Build consumer example for ${{ matrix.target }}
               working-directory: examples
